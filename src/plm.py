@@ -27,6 +27,9 @@
     Bi-encoder     : 글과 댓글을 같은 인코더로 따로 읽고 [CLS] 두 개를 이어 붙여 판단 (따로 읽기, fine-tuning 전용)
     max_length=128 — 문장쌍 3,000개 중 128 토큰을 넘는 것은 5~8개뿐 (나머지는 잘리지 않음)
 
+지름길 완화 학습 (가설 3, notebooks/project_h3.ipynb 에서 finetune_one 을 직접 부른다)
+    debias="reweight" / "poe" : 글만 보는 편향 모델의 train 내부 OOF 점수로 손실을 바꾼다 (debias_loss 참고).
+
 자원 규칙 (Colab 무료 GPU, 학습 1회 30분 이내)
     - 하이퍼파라미터는 고정값만 쓰고 test fold를 보고 고르지 않는다 (검증 셋이 없으므로 조기 종료도 없음).
       공통: epoch 3, batch 32, warmup 10%, weight decay 0.01, 클래스 가중 CE
@@ -187,9 +190,10 @@ def pad(enc, b, tok, device):
     return {k: v.to(device) for k, v in tok.pad(feats, return_tensors="pt").items()}
 
 
-def batches(enc, idx, tok, device, labels=None):
+def batches(enc, idx, tok, device, labels=None, bias=None):
     """인덱스 순서대로 BATCH 개씩 잘라, 배치 안에서 가장 긴 길이에 맞춰 패딩한 텐서를 낸다.
-    따로 읽기는 enc 가 (맥락, 댓글) 튜플이고, 둘을 각각 패딩한다."""
+    따로 읽기는 enc 가 (맥락, 댓글) 튜플이고, 둘을 각각 패딩한다.
+    bias 가 있으면 같은 행의 편향 모델 log 확률(n × 2)을 "bias" 로 함께 낸다 (가설 3 의 재가중·PoE)."""
     for s in range(0, len(idx), BATCH):
         b = idx[s:s + BATCH]
         if isinstance(enc, tuple):
@@ -198,6 +202,8 @@ def batches(enc, idx, tok, device, labels=None):
             out = pad(enc, b, tok, device)
         if labels is not None:
             out["labels"] = torch.as_tensor(labels[b], device=device)
+        if bias is not None:
+            out["bias"] = torch.as_tensor(bias[b], dtype=torch.float32, device=device)
         yield out
 
 
@@ -320,7 +326,27 @@ def predict_logits(model, enc, n, tok, device, use_amp):
     return torch.cat(out).numpy()
 
 
-def finetune_one(model_dir, train, test, mode, device, method="finetune", seed=SEED, extra_tests=None):
+def debias_loss(logits, labels, bias_logp, weight, debias):
+    """가설 3: 편향 모델(글만 보는 모델)이 쉽게 맞히는 몫을 덜 배우게 하는 손실. 추가 하이퍼파라미터는 없다.
+
+    bias_logp : 편향 모델의 log 확률 (배치 × 2). train 내부 OOF 점수에서 만들므로 test 를 보지 않는다.
+    reweight  : 행마다 클래스 가중 CE 에 (1 − 편향 모델이 정답에 준 확률)을 곱하고, 가중치 합으로 나눈다
+                (가중 평균이라 학습률의 실효 크기는 기준과 비슷하게 유지된다).
+    poe       : 학습 때만 log_softmax(본 모델) + 편향 log 확률을 합친 점수로 CE 를 계산한다
+                (Product of Experts). 예측에는 본 모델 logit 만 쓴다.
+    """
+    if debias == "reweight":
+        ce = torch.nn.functional.cross_entropy(logits, labels, weight=weight, reduction="none")
+        w = 1 - bias_logp.gather(1, labels[:, None]).squeeze(1).exp()
+        return (ce * w).sum() / (weight[labels] * w).sum().clamp_min(1e-8)
+    if debias == "poe":
+        combined = torch.log_softmax(logits, -1) + bias_logp
+        return torch.nn.functional.cross_entropy(combined, labels, weight=weight)
+    raise ValueError(f"알 수 없는 debias: {debias}")
+
+
+def finetune_one(model_dir, train, test, mode, device, method="finetune", seed=SEED, extra_tests=None,
+                 debias=None, bias_score=None):
     """fold 하나를 학습하고 (정답, test 예측, 비용 정보) 를 돌려준다. 하이퍼파라미터는 고정값만 쓴다.
 
     mode             : 읽는 방식 ("comment" / "cross" / "context" / "bi"). 예전 호출의 True/False 는 cross/comment 로 읽는다.
@@ -328,6 +354,8 @@ def finetune_one(model_dir, train, test, mode, device, method="finetune", seed=S
     method="lora"    : 원래 가중치는 고정, query·value 의 LoRA 행렬과 분류 헤드만 학습
     extra_tests      : {이름: df} — 학습이 끝난 같은 모델로 추가 입력(예: Context 를 바꿔 끼운 test)을 예측한다.
                        학습에는 쓰지 않는다.
+    debias           : None(기본 학습) / "reweight" / "poe" — 가설 3 의 지름길 완화 학습 (debias_loss 참고)
+    bias_score       : debias 를 쓸 때 train 행 순서대로의 편향 모델 점수 (혐오 logit − 비혐오 logit)
 
     info 에는 비용 정보와 함께 행별 결과가 담긴다 (행 순서는 입력 df 그대로).
         info["score"]                    : test 행별 점수 = 혐오 logit − 비혐오 logit
@@ -354,6 +382,11 @@ def finetune_one(model_dir, train, test, mode, device, method="finetune", seed=S
     counts = np.bincount(y_tr, minlength=2)
     weight = torch.tensor(len(y_tr) / (2 * counts), dtype=torch.float32, device=device)
     loss_fn = torch.nn.CrossEntropyLoss(weight=weight)
+    bias_logp = None
+    if debias is not None:
+        s = np.asarray(bias_score, dtype=np.float64)
+        assert len(s) == len(y_tr) and np.isfinite(s).all(), "편향 점수가 train 행과 맞지 않습니다"
+        bias_logp = np.stack([-np.logaddexp(0, s), -np.logaddexp(0, -s)], 1)  # [log P(비혐오), log P(혐오)]
 
     steps = EPOCHS * math.ceil(len(y_tr) / BATCH)
     params = [p for p in model.parameters() if p.requires_grad]
@@ -370,10 +403,11 @@ def finetune_one(model_dir, train, test, mode, device, method="finetune", seed=S
         model.train()
         for _ in range(EPOCHS):
             losses = []
-            for b in batches(enc_tr, rng.permutation(len(y_tr)), tok, device, labels=y_tr):
-                labels = b.pop("labels")
+            for b in batches(enc_tr, rng.permutation(len(y_tr)), tok, device, labels=y_tr, bias=bias_logp):
+                labels, bl = b.pop("labels"), b.pop("bias", None)
                 with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
-                    loss = loss_fn(model(**b).logits.float(), labels)
+                    logits = model(**b).logits.float()
+                loss = loss_fn(logits, labels) if debias is None else debias_loss(logits, labels, bl, weight, debias)
                 peak = max(peak, gpu_mem_mb(device))  # 순전파 직후 (활성값이 남아 있을 때)
                 opt.zero_grad()
                 scaler.scale(loss).backward()
